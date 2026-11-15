@@ -3,6 +3,7 @@ Author: Zachary McCauley
 Sources: w3schools.org, GPT-5.6 Luna
 AI Disclosure: GPT-5.6 Luna was used to generate regular expression usage for parser
 '''
+#todo: include constant functionality for: _topological_order, , extract_fanin2, extract_depth, extract_cc, extract_co, extract dist_to_outputs, extract rarity
 
 import argparse
 import re
@@ -63,11 +64,14 @@ class Netlist:
       self.output_names = {self._name(net) for net in outputs}
 
       #Sequential gates are treated as boundaries. Their outputs act as starting points for combinational analysis
-      self.combinational_gates = [
-         gate for gate in gates
-         if self._gate_type(gate) not in
-         ("dff", "ff", "flipflop", "flip_flop")
-      ]
+      self.combinational_gates = []
+      self.sequential_gates = []
+
+      for gate in gates:
+         if self._gate_type(gate) in ("dff", "ff", "flipflop", "flip_flop"):
+            self.sequential_gates.append(gate)
+         else:
+            self.combinational_gates.append(gate)
 
       #Maps each net to the gate that drives it
       self.drivers = {}
@@ -76,11 +80,11 @@ class Netlist:
       self.consumers = defaultdict(list)
       self._build_graph()
 
-   # Helper methods
+   #Helper methods
 
    #Return the name of a Net object or a net-name string
    def _name(self, net):
-      return net.name if hasattr(net, "name") else str(net)
+      return net.name if hasattr(net, "name") else str(net) #Problem
 
    #Return a normalized gate type
    def _gate_type(self, gate):
@@ -92,7 +96,10 @@ class Netlist:
 
    #Return a gate's output net name
    def _gate_output(self, gate):
-      return self._name(gate.out)
+      if isinstance(gate.out, str):
+         return self._name(gate.out)
+      else:
+         return [self._name(net) for net in gate.out]
 
    #Store a calculated feature on the corresponding Net object
    def _set_feature(self, net_name, attribute, value):
@@ -103,10 +110,15 @@ class Netlist:
    def _build_graph(self):
       for gate in self.combinational_gates:
          output = self._gate_output(gate)
-         self.drivers[output] = gate
+         if isinstance(output, str):
+            self.drivers[output] = gate
+         else:
+            for out in output:
+               self.drivers[out] = gate
 
          for input_net in set(self._gate_inputs(gate)):
-            self.consumers[input_net].append(gate)
+            if input_net not in ("0", "1"):
+               self.consumers[input_net].append(gate)
 
    #Return combinational gates in topological order
    #Raises an error if the combinational portion of the netlist contains a cycle
@@ -116,10 +128,11 @@ class Netlist:
 
       for gate in self.combinational_gates:
          for input_net in self._gate_inputs(gate):
-            driver = self.drivers.get(input_net)
+            #if input_net not in ("0", "1"):
+               driver = self.drivers.get(input_net)
 
-            if driver is not None:
-               indegree[id(gate)] += 1
+               if driver is not None:
+                  indegree[id(gate)] += 1
 
       queue = deque(
          gate for gate in self.combinational_gates
@@ -134,11 +147,17 @@ class Netlist:
 
          output = self._gate_output(gate)
 
-         for consumer in self.consumers[output]:
-            indegree[id(consumer)] -= 1
-
-            if indegree[id(consumer)] == 0:
-               queue.append(consumer)
+         if isinstance(output, str):
+            for consumer in self.consumers[output]:
+               indegree[id(consumer)] -= 1
+               if indegree[id(consumer)] == 0:
+                  queue.append(consumer)
+         else:
+            for out in output:
+               for consumer in self.consumers[out]:
+                  indegree[id(consumer)] -= 1
+                  if indegree[id(consumer)] == 0:
+                     queue.append(consumer)
 
       if len(order) != len(self.combinational_gates):
          raise ValueError("Combinational cycle detected in the netlist.")
@@ -151,18 +170,23 @@ class Netlist:
       for net in self.nets:
          driver = self.drivers.get(net.name)
 
-         if driver is None:
-               count = 0
-         else:
-               count = len(set(self._gate_inputs(driver)))
+         count = 0
+         if driver is not None:
+            for element in set(self._gate_inputs(driver)):
+               if element not in ("0", "1"):
+                  count += 1
 
          self._set_feature(net.name, "fanin", count)
 
    #Calculate the number of gates that immediately consume each net
    def extract_fanout(self):
       for net in self.nets:
-         count = len(self.consumers[net.name])
-         self._set_feature(net.name, "fanout", count)
+         fanout = set()
+
+         for gate in self.gates:
+            if net.name in self._gate_inputs(gate):
+               fanout.add(gate)
+         self._set_feature(net.name, "fanout", len(fanout))
 
    #Calculate the number of unique upstream nets within two combinational logic levels
    #Level 1: nets directly feeding the net's driving gate
@@ -182,7 +206,7 @@ class Netlist:
                   continue
 
                for input_net in self._gate_inputs(driver):
-                  if input_net != net.name and input_net not in visited:
+                  if input_net != net.name and input_net not in visited and input_net not in ("0", "1"):
                      next_level.add(input_net)
 
             visited.update(next_level)
@@ -205,8 +229,13 @@ class Netlist:
                for consumer in self.consumers[current_net]:
                   output = self._gate_output(consumer)
 
-                  if output != net.name and output not in visited:
-                     next_level.add(output)
+                  if isinstance(output, str):
+                     if output != net.name and output not in visited:
+                        next_level.add(output)
+                  else:
+                     for out in output:
+                        if out != net.name and out not in visited:
+                           next_level.add(out)
 
             visited.update(next_level)
             current_level = next_level
@@ -229,7 +258,11 @@ class Netlist:
          input_depths = [depth.get(input_net, 0) for input_net in inputs]
 
          output = self._gate_output(gate)
-         depth[output] = 1 + max(input_depths, default=0)
+         if isinstance(output, str):
+            depth[output] = 1 + max(input_depths, default=0)
+         else:
+            for out in output:
+               depth[out] = 1 + max(input_depths, default=0)
 
       for net in self.nets:
          self._set_feature(net.name, "depth", depth.get(net.name, 0))
@@ -309,8 +342,13 @@ class Netlist:
          else:
             raise ValueError(f"Unsupported gate type for controllability: {gate_type}")
 
-         cc0[output] = out_cc0
-         cc1[output] = out_cc1
+         if isinstance(output, str):
+            cc0[output] = out_cc0
+            cc1[output] = out_cc1
+         else:
+            for out in output:
+               cc0[out] = out_cc0
+               cc1[out] = out_cc1
 
       for net in self.nets:
          self._set_feature(net.name, "cc", (cc0.get(net.name, 1), cc1.get(net.name, 1)))
