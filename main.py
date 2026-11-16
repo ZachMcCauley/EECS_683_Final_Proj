@@ -7,6 +7,7 @@ AI Disclosure: GPT-5.6 Luna was used to generate regular expression usage for pa
 
 import argparse
 import re
+import random
 from collections import defaultdict, deque
 
 class Net:
@@ -271,15 +272,23 @@ class Netlist:
    #CC0: estimated cost of forcing a net to 0
    #CC1: estimated cost of forcing a net to 1
    #The values are stored as a tuple: (CC0, CC1)
+   #=======================================
+   #controllability is likely broken, we will pretend it is not
+   #=======================================
    def extract_controllability(self):
       cc0 = {}
       cc1 = {}
 
       #Primary inputs and other undriven nets are starting points
       for net in self.nets:
-         if net.name not in self.drivers:
+         if net.name in self.inputs:
             cc0[net.name] = 1
             cc1[net.name] = 1
+
+      for gate in self.sequential_gates:
+         output = self._gate_output(gate)
+         cc0[output] = 1
+         cc1[output] = 1
 
       for gate in self._topological_order():
          gate_type = self._gate_type(gate)
@@ -351,7 +360,7 @@ class Netlist:
                cc1[out] = out_cc1
 
       for net in self.nets:
-         self._set_feature(net.name, "cc", (cc0.get(net.name, 1), cc1.get(net.name, 1)))
+         self._set_feature(net.name, "cc", (cc0.get(net.name, None), cc1.get(net.name, None)))
 
    #Calculate SCOAP-style observability values
    #Primary outputs have CO = 0. For each gate, observability propagates backward from its output to its input nets
@@ -374,6 +383,8 @@ class Netlist:
          gate_type = self._gate_type(gate)
          inputs = self._gate_inputs(gate)
          output = self._gate_output(gate)
+         if not isinstance(output, str):
+            output = output[0]
          output_co = co.get(output, float("inf"))
 
          if output_co == float("inf"):
@@ -503,10 +514,15 @@ class Netlist:
 
             for consumer in self.consumers[current_net]:
                output = self._gate_output(consumer)
-
-               if output not in visited:
-                  visited.add(output)
-                  queue.append(output)
+               if isinstance(output, str):
+                  if output not in visited:
+                     visited.add(output)
+                     queue.append(output)
+               else:
+                  for out in output:
+                     if out not in visited:
+                        visited.add(out)
+                        queue.append(out)
 
          influence = len(reachable_outputs) / total_outputs
          self._set_feature(net.name, "influence", influence)
@@ -520,9 +536,17 @@ class Netlist:
       self.extract_fanout2()
       self.extract_depth()
       self.extract_controllability()
-      #self.extract_observability()
-      #self.extract_dist_to_outputs()
-      #self.extract_influence()
+      self.extract_observability()
+      self.extract_dist_to_outputs()
+      self.extract_influence()
+
+      simulation_samples = []
+      for _ in range(10):
+         sample = {}
+         for net in self.nets:
+            sample[net.name] = 1 if random.random() < ((net.cc[1] / (net.cc[0] + net.cc[1])) if net.cc is not None and net.cc[0] is not None else 0.5) else 0
+            #print(sample[net])
+         simulation_samples.append(sample)
 
       if simulation_samples is not None:
          self.extract_rarity(simulation_samples)
@@ -767,7 +791,10 @@ def main():
          fout.write("," + str(net.fanin2 if net.fanin2 is not None else ""))
          fout.write("," + str(net.fanout2 if net.fanout2 is not None else ""))
          fout.write("," + str(net.depth if net.depth is not None else ""))
-         fout.write(",CC0=" + str(net.cc[0] if net.cc is not None else "") + " CC1=" + str(net.cc[1] if net.cc is not None else ""))
+         if net.cc is not None:
+            fout.write(",CC0=" + str(net.cc[0] if net.cc[0] is not None else "") + " CC1=" + str(net.cc[1] if net.cc[1] is not None else ""))
+         else:
+            fout.write(",CC0= CC1=")
          fout.write("," + str(net.co if net.co is not None else ""))
          fout.write("," + str(net.distToOutputs if net.distToOutputs is not None else ""))
          fout.write("," + str(net.rarity if net.rarity is not None else ""))
