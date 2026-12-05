@@ -3,7 +3,6 @@ Author: Zachary McCauley
 Sources: w3schools.org, GPT-5.6 Luna
 AI Disclosure: GPT-5.6 Luna was used to generate regular expression usage for parser
 '''
-#todo: include constant functionality for: _topological_order, , extract_fanin2, extract_depth, extract_cc, extract_co, extract dist_to_outputs, extract rarity
 
 import argparse
 import re
@@ -551,7 +550,54 @@ class Netlist:
       if simulation_samples is not None:
          self.extract_rarity(simulation_samples)
 
-#Expand a vector declaration into individual net names
+class Module:
+   """Everything needed about one module definition: its ports, their
+   directions (so instances of it can be analyzed), and its statements."""
+   def __init__(self, name, header, body):
+      self.name = name
+      self.statements = [s.strip() for s in body.split(";") if s.strip()]
+      self.port_order = []   #port names in header order (for positional connections)
+      self.port_dir = {}     #port name -> "input" / "output" / "inout"
+      self.children = set()  #names of other defined modules instantiated inside this one
+      self.size = 0          #number of gate / instance statements
+
+      self._parse_header(header or "")
+
+      #Non-ANSI style: directions come from declarations in the body
+      for statement in self.statements:
+         declaration = parse_declaration(statement)
+
+         if declaration and declaration[0] in ("input", "output"):
+            for port in declaration[3]:
+               self.port_dir[port] = declaration[0]
+
+               if port not in self.port_order:
+                  self.port_order.append(port)
+
+   def _parse_header(self, header):
+      current = None
+
+      for item in split_top(header):
+         match = re.fullmatch(
+            r"(?:(input|output|inout)\s+)?"
+            r"(?:(?:wire|reg)\s+)?"
+            r"(?:\[\s*\d+\s*:\s*\d+\s*\]\s*)?"
+            r"(\w+)",
+            item.strip()
+         )
+
+         if not match:
+            continue
+
+         if match.group(1):
+            current = match.group(1)
+
+         port = match.group(2)
+         self.port_order.append(port)
+
+         if current is not None:
+            self.port_dir[port] = current
+
 def expand_net(name, msb=None, lsb=None):
    name = name.strip()
 
@@ -579,6 +625,286 @@ def get_constant(signal):
 
    return None
 
+PRIMITIVES = ("nand", "and", "nor", "or", "not", "buf", "xor", "xnor")
+
+#<type> [#(params)] <instance name> ( ... )
+INSTANCE_PATTERN = r"(\w+)\s+(?:#\s*\([^)]*\)\s*)?(\w+)\s*\((.*)\)"
+
+#Split on commas that are not inside (), [] or {}
+def split_top(text):
+   parts = []
+   current = ""
+   depth = 0
+
+   for ch in text:
+      if ch in "([{":
+         depth += 1
+      elif ch in ")]}":
+         depth -= 1
+
+      if ch == "," and depth == 0:
+         parts.append(current)
+         current = ""
+      else:
+         current += ch
+
+   parts.append(current)
+
+   return [part.strip() for part in parts]
+
+#Flatten concatenations such as {a, b[0]} into individual signals
+def split_signals(signal):
+   signal = signal.strip()
+
+   if signal.startswith("{") and signal.endswith("}"):
+      result = []
+
+      for part in split_top(signal[1:-1]):
+         result.extend(split_signals(part))
+
+      return result
+
+   return [signal] if signal else []
+
+#Returns (type, msb, lsb, [names]) for input/output/wire/reg declarations, else None
+def parse_declaration(statement):
+   match = re.fullmatch(
+      r"(input|output|wire|reg)\s+"
+      r"(?:(?:wire|reg)\s+)?"
+      r"(?:\[\s*(\d+)\s*:\s*(\d+)\s*\]\s*)?"
+      r"(.+)",
+      statement,
+      re.DOTALL
+   )
+
+   if not match:
+      return None
+
+   names = [name.strip() for name in match.group(4).split(",") if name.strip()]
+
+   return match.group(1), match.group(2), match.group(3), names
+
+#Find every module definition in the file (dff included, if it is declared)
+def parse_modules(verilog):
+   modules = {}
+
+   for match in re.finditer(
+      r"\bmodule\s+(\w+)\s*"
+      r"(?:#\s*\(.*?\)\s*)?"
+      r"(?:\(([^;]*)\))?\s*;"
+      r"(.*?)\bendmodule\b",
+      verilog,
+      re.DOTALL
+   ):
+      name = match.group(1)
+
+      if name in modules:
+         raise ValueError(f"Module {name} is defined more than once")
+
+      modules[name] = Module(name, match.group(2), match.group(3))
+
+   return modules
+
+#Record which modules instantiate which, and how many gates/instances each has
+def analyze_hierarchy(modules):
+   for module in modules.values():
+      for statement in module.statements:
+         match = re.fullmatch(INSTANCE_PATTERN, statement, re.DOTALL)
+
+         if not match:
+            continue
+
+         inst_type = match.group(1)
+
+         if inst_type in modules or inst_type in PRIMITIVES or inst_type == "dff":
+            module.size += 1
+
+         if inst_type in modules and inst_type != module.name:
+            module.children.add(inst_type)
+
+#The top module is the one that no other module instantiates
+def find_top_module(modules):
+   instantiated = set()
+
+   for module in modules.values():
+      instantiated |= module.children
+
+   candidates = [m for m in modules.values() if m.name not in instantiated]
+
+   if not candidates:
+      raise ValueError("Could not determine top module (circular hierarchy)")
+
+   #If several modules are never instantiated (e.g. an unused dff definition),
+   #prefer one that builds on other modules, then the largest one
+   return max(candidates, key=lambda m: (len(m.children) > 0, m.size))
+
+#Work out the input and output signals of an instance of a user-defined module
+#(this is how a declared dff module gets interpreted when used elsewhere)
+def resolve_instance(sub, connections):
+   gate_inputs = []
+   gate_outputs = []
+
+   named = re.findall(r"\.(\w+)\s*\(\s*([^)]*?)\s*\)", connections)
+
+   if named:
+      pairs = named
+   else:
+      pairs = list(zip(sub.port_order, split_top(connections)))
+
+   for port, signal in pairs:
+      direction = sub.port_dir.get(port)
+
+      for s in split_signals(signal):
+         if is_net(s):
+            if direction == "output":
+               gate_outputs.append(s)
+            else:
+               gate_inputs.append(s)
+         elif direction != "output":
+            constant = get_constant(s)
+
+            if constant is not None:
+               gate_inputs.append(constant)
+
+   if not gate_outputs:
+      return gate_inputs, None
+
+   if len(gate_outputs) == 1:
+      return gate_inputs, gate_outputs[0]
+
+   return gate_inputs, gate_outputs
+
+#Build the nets, inputs, outputs and gates of a single module
+def build_module(module, modules):
+   nets = []
+   inputs = []
+   outputs = []
+   gates = []
+   net_names = set()
+
+   def add_net(name):
+      name = name.strip()
+
+      #Ignore constants
+      if re.fullmatch(r"\d+'[bBoOdDhH][0-9a-fA-F_xXzZ]+", name):
+         return
+
+      if name and name not in net_names:
+         nets.append(Net(name))
+         net_names.add(name)
+
+   #Ports listed only in the header (no separate declaration) still count as nets
+   for port in module.port_order:
+      if port not in module.port_dir:
+         add_net(port)
+
+   for statement in module.statements:
+      #Input/output/wire declarations
+      declaration = parse_declaration(statement)
+
+      if declaration:
+         declaration_type, msb, lsb, names = declaration
+
+         for name in names:
+            for net_name in expand_net(name, msb, lsb):
+               add_net(net_name)
+
+               if declaration_type == "input":
+                  if net_name not in inputs:
+                     inputs.append(net_name)
+
+               elif declaration_type == "output":
+                  if net_name not in outputs:
+                     outputs.append(net_name)
+
+         continue
+
+      #Gate declarations / module instances
+      gate_match = re.fullmatch(INSTANCE_PATTERN, statement, re.DOTALL)
+
+      if not gate_match:
+         continue
+
+      gate_type = gate_match.group(1)
+      gate_name = gate_match.group(2)
+      connections = gate_match.group(3)
+      gate_inputs = []
+      gate_output = None
+
+      #Instance of a module defined in this file (includes a declared dff)
+      if gate_type in modules and gate_type != module.name:
+         gate_inputs, gate_output = resolve_instance(modules[gate_type], connections)
+
+      #Built-in dff (no dff module declared) uses named connections
+      elif gate_type == "dff":
+         ports = re.findall(r"\.(\w+)\s*\(\s*([^)]+)\s*\)", connections)
+
+         for port, signal in ports:
+            signal = signal.strip()
+
+            if port == "Q":
+               gate_output = signal
+            elif is_net(signal):
+               gate_inputs.append(signal)
+            else:
+               signal = get_constant(signal)
+               if signal is not None:
+                  gate_inputs.append(signal)
+
+      elif gate_type == "buf":
+         signals = split_top(connections)
+
+         if len(signals) < 2:
+            continue
+
+         gate_output = signals[:-1]
+
+         if is_net(signals[-1]):
+            gate_inputs.append(signals[-1])
+         else:
+            b_value = get_constant(signals[-1])
+            if b_value is not None:
+               gate_inputs.append(b_value)
+
+      #Other gates use positional connections
+      elif gate_type in PRIMITIVES:
+         signals = split_top(connections)
+
+         if len(signals) < 2:
+            continue
+
+         gate_output = signals[0]
+
+         for signal in signals[1:]:
+            if is_net(signal):
+               gate_inputs.append(signal)
+            else:
+               signal = get_constant(signal)
+               if signal is not None:
+                  gate_inputs.append(signal)
+
+      else:
+         continue
+
+      if gate_output is None:
+         continue
+
+      #Add connections to net list
+      if isinstance(gate_output, str):
+         add_net(gate_output)
+      else:
+         for signal in gate_output:
+            add_net(signal)
+
+      for signal in gate_inputs:
+         if signal not in ("1", "0"):
+            add_net(signal)
+
+      #Create gate object
+      gates.append(gate(gate_name, gate_type, gate_inputs, gate_output))
+
+   return nets, inputs, outputs, gates
+
 def main():
    parser = argparse.ArgumentParser(description="Script to interpret netlist designs")
    parser.add_argument("filename", type=str, help="Name of netlist file")
@@ -590,196 +916,30 @@ def main():
          #Remove comments
          verilog = re.sub(r"/\*.*?\*/", "", verilog, flags=re.DOTALL) #multi line comment /* ... */
          verilog = re.sub(r"//.*", "", verilog) #single line comment //
-         #Extract only the top module
-         module_match = re.search(r"\bmodule\s+\w+\s*\([^;]*\)\s*;(.*?)\bendmodule\b", verilog, re.DOTALL)
 
-         if not module_match:
+         #Extract every module (a declared dff module is interpreted like any other)
+         modules = parse_modules(verilog)
+
+         if not modules:
             raise ValueError("No module found")
 
-         module = module_match.group(1)
-         #Data collections
-         nets = []
-         inputs = []
-         outputs = []
-         gates = []
-         net_names = set()
+         #Determine which module is the top module
+         analyze_hierarchy(modules)
+         top_module = find_top_module(modules)
 
-         def add_net(name):
-            name = name.strip()
-
-            #Ignore constants
-            if re.fullmatch(r"\d+'[bBoOdDhH][0-9a-fA-F_xXzZ]+", name):
-               return
-
-            if name and name not in net_names:
-               nets.append(Net(name))
-               net_names.add(name)
-
-         #Process individual statements
-         statements = module.split(";")
-
-         for statement in statements:
-            statement = statement.strip()
-
-            if not statement:
-               continue
-
-            #Input/output/wire declarations
-            declaration = re.fullmatch(
-               r"(input|output|wire|reg)\s+"
-               r"(?:\[(\d+)\s*:\s*(\d+)\]\s*)?"
-               r"(.+)",
-               statement,
-               re.DOTALL
-            )
-
-            if declaration:
-               declaration_type = declaration.group(1)
-               msb = declaration.group(2)
-               lsb = declaration.group(3)
-               names = declaration.group(4)
-
-               for name in names.split(","):
-                  name = name.strip()
-
-                  for net_name in expand_net(name, msb, lsb):
-                     add_net(net_name)
-
-                     if declaration_type == "input":
-                        if net_name not in inputs:
-                           inputs.append(net_name)
-
-                     elif declaration_type == "output":
-                        if net_name not in outputs:
-                           outputs.append(net_name)
-
-               continue
-
-            #Gate declarations
-            gate_match = re.fullmatch(
-               r"(nand|and|nor|or|not|buf|xor|xnor|dff)\s+"
-               r"(\w+)\s*\((.*)\)",
-               statement,
-               re.DOTALL
-            )
-
-            if not gate_match:
-               continue
-
-            gate_type = gate_match.group(1)
-            gate_name = gate_match.group(2)
-            connections = gate_match.group(3)
-            gate_inputs = []
-            gate_output = None
-
-            #DFF uses named connections
-            if gate_type == "dff":
-               ports = re.findall(r"\.(\w+)\s*\(\s*([^)]+)\s*\)", connections)
-
-               for port, signal in ports:
-                  signal = signal.strip()
-
-                  if port == "Q":
-                     gate_output = signal                     
-                  elif is_net(signal):
-                     gate_inputs.append(signal)
-                  else:
-                     signal = get_constant(signal)
-                     if signal is not None:
-                        gate_inputs.append(signal)
-
-            elif gate_type == "buf":
-               signals = [
-                  signal.strip()
-                  for signal in connections.split(",")
-               ]
-               
-               if len(signals) < 2:
-                  continue
-
-               for signal in signals[:-1]:
-                  if gate_output is None:
-                     gate_output = [signal]
-                  else:
-                     gate_output.append(signal)
-               
-               if is_net(signals[-1]):
-                  gate_inputs.append(signals[-1])
-               else:
-                  b_value = get_constant(signals[-1])
-                  if b_value is not None:
-                     gate_inputs.append(b_value)
-
-            #Other gates use positional connections
-            else:
-               signals = [
-                  signal.strip()
-                  for signal in connections.split(",")
-               ]
-
-               if len(signals) < 2:
-                  continue
-
-               gate_output = signals[0]
-
-               for signal in signals[1:]:
-                  if is_net(signal):
-                     gate_inputs.append(signal)
-                  else:
-                     signal = get_constant(signal)
-                     if signal is not None:
-                        gate_inputs.append(signal)
-
-            if gate_output is None:
-               continue
-
-            #Add connections to net list
-            if isinstance(gate_output, str):
-               add_net(gate_output)
-            else:
-               for signal in gate_output:
-                  if signal not in ("1", "0"):
-                     add_net(signal)
-
-            for signal in gate_inputs:
-               if signal not in ("1", "0"):
-                  add_net(signal)
-
-            #Create gate object
-            gates.append(gate(gate_name, gate_type, gate_inputs, gate_output))
-
-         '''#Display results
-         print("\nINPUTS:")
-         for net in inputs:
-            print(net)
-
-         print("\nOUTPUTS:")
-         for net in outputs:
-            print(net)
-
-         print("\nNETS:")
-         for net in nets:
-            print(net.name)
-
-         print("\nGATES:")
-         for g in gates:
-            print(f"{g.name}: {g.type} Inputs={g.inputs} Output={g.out}")
-
-         print("\nSUMMARY:")
-         #design8.v should be 8,28,107,83
-         print("Total inputs:", len(inputs))
-         print("Total outputs:", len(outputs))
-         print("Total nets:", len(nets))
-         print("Total gates:", len(gates))'''
+         #inputs, outputs, nets and gates hold the top module only
+         nets, inputs, outputs, gates = build_module(top_module, modules)
 
    except FileNotFoundError:
       print("File not found")
+      return
    except ValueError as error:
       print(error)
+      return
 
    extracted_netlist = Netlist(inputs, outputs, gates, nets)
    extracted_netlist.extract_features()
-
+   
    #create csv output file
    outfile = re.sub(r'.[^.]+$', "", args.filename)
    with open(outfile + ".csv", "w") as fout:
@@ -799,6 +959,6 @@ def main():
          fout.write("," + str(net.distToOutputs if net.distToOutputs is not None else ""))
          fout.write("," + str(net.rarity if net.rarity is not None else ""))
          fout.write("," + str(net.influence if net.influence is not None else "") + "\n")
-
+            
 if __name__ == "__main__":
-    main()
+   main()
