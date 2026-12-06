@@ -1,12 +1,16 @@
 '''
-Author: Zachary McCauley
-Sources: w3schools.org, GPT-5.6 Luna
+Author: Zachary McCauley, Drew Franke
+Sources: w3schools.org, GPT-5.6 Luna, Claude Sonnet 5.5
 AI Disclosure: GPT-5.6 Luna was used to generate regular expression usage for parser
+Class Netlist3 was developed with Claude Sonnet 5.5 assistance
 '''
 
 import argparse
+import math
+import os
 import re
 import random
+import numpy as np
 from collections import defaultdict, deque
 
 class Net:
@@ -62,6 +66,11 @@ class Netlist:
       self.net_map = {net.name: net for net in nets}
       self.input_names = {self._name(net) for net in inputs}
       self.output_names = {self._name(net) for net in outputs}
+      #Full-scan assumption: flop D pins are observable, flop Q pins are controllable
+      self.obs_points = set(self.output_names)
+      for g in gates:
+         if self._gate_type(g) in ("dff","ff","flipflop","flip_flop") and g.inputs:
+            self.obs_points.add(self._name(g.inputs[-1]))
 
       #Sequential gates are treated as boundaries. Their outputs act as starting points for combinational analysis
       self.combinational_gates = []
@@ -374,7 +383,7 @@ class Netlist:
    def extract_observability(self):
       co = {net.name: float("inf") for net in self.nets}
 
-      for output in self.output_names:
+      for output in self.obs_points:
          if output in co:
             co[output] = 0
 
@@ -439,7 +448,7 @@ class Netlist:
       distance = {net.name: float("inf") for net in self.nets}
       queue = deque()
 
-      for output in self.output_names:
+      for output in self.obs_points:
          if output in distance:
             distance[output] = 0
             queue.append(output)
@@ -913,9 +922,181 @@ def build_module(module, modules):
 
    return nets, inputs, outputs, gates
 
+class Netlist3(Netlist):
+    GROUPS = {"and": "andlike", "nand": "andlike", "or": "orlike", "nor": "orlike",
+              "xor": "xorlike", "xnor": "xorlike", "not": "invbuf", "buf": "invbuf", "dff": "flop"}
+
+    def prune_unconnected(self):
+        """Drop declared wires that nothing drives and nothing reads (they are not part of the circuit graph)."""
+        used = set(self.input_names) | set(self.output_names)
+        for g in self.gates:
+            used.update(i for i in self._gate_inputs(g) if i not in ("0", "1"))
+            o = self._gate_output(g)
+            used.update([o] if isinstance(o, str) else o)
+        self.nets = [n for n in self.nets if n.name in used]
+        self.net_map = {n.name: n for n in self.nets}
+
+    # ---- simulation-based signal probability (full-scan assumption: PIs and flop Q's are random) ----
+    def simulate(self, N=4000, seed=1):
+        rng = np.random.default_rng(seed)
+        val = {"0": np.zeros(N, bool), "1": np.ones(N, bool)}
+        for n in self.nets:
+            if n.name not in self.drivers:
+                val[n.name] = rng.integers(0, 2, N).astype(bool)
+        for g in self._topological_order():
+            t = self._gate_type(g)
+            ins = [val.get(i, val["0"]) for i in self._gate_inputs(g)]
+            if t in ("and", "nand"): r = np.logical_and.reduce(ins)
+            elif t in ("or", "nor"): r = np.logical_or.reduce(ins)
+            elif t in ("xor", "xnor"): r = np.logical_xor.reduce(ins)
+            else: r = ins[0]
+            if t in ("nand", "nor", "xnor", "not"): r = ~r
+            o = self._gate_output(g)
+            for x in ([o] if isinstance(o, str) else o):
+                val[x] = r
+        return {n.name: float(val[n.name].mean()) if n.name in val else 0.5 for n in self.nets}
+
+    def extract_all(self):
+        self.prune_unconnected()
+        for f in (self.extract_fanin, self.extract_fanout, self.extract_fanin2, self.extract_fanout2,
+                  self.extract_depth, self.extract_controllability, self.extract_observability,
+                  self.extract_dist_to_outputs, self.extract_influence):
+            f()
+        names = [n.name for n in self.nets]
+        idx = {n: i for i, n in enumerate(names)}
+        order = self._topological_order()
+        F = {n: {} for n in names}
+
+        # signal probability / rarity
+        p1 = self.simulate()
+        for n in names:
+            F[n]["p1"] = p1[n]
+            F[n]["rarity"] = min(p1[n], 1 - p1[n])
+
+        # transitive cones (bit-masks over net indices) and path counts
+        fi = {n: 0 for n in names}          # fan-in cone mask (excludes the net itself)
+        paths = {n: 1 for n in names}       # #structural paths from any source (PI / flop Q / constant) to net
+        mind = {n: 0 for n in names}        # min #gates from any source
+        for g in order:
+            ins = [i for i in self._gate_inputs(g) if i in idx]
+            m = 0
+            for i in ins:
+                m |= fi[i] | (1 << idx[i])
+            pc = sum(paths[i] for i in ins) if ins else 1
+            md = 1 + min((mind[i] for i in ins), default=0)
+            o = self._gate_output(g)
+            for x in ([o] if isinstance(o, str) else o):
+                if x in idx:
+                    fi[x] = m; paths[x] = pc; mind[x] = md
+        fo = {n: 0 for n in names}          # fan-out cone mask
+        for g in reversed(order):
+            o = self._gate_output(g)
+            outs = [o] if isinstance(o, str) else o
+            for i in self._gate_inputs(g):
+                if i not in idx:
+                    continue
+                for x in outs:
+                    if x in idx:
+                        fo[i] |= fo[x] | (1 << idx[x])
+        src_mask = 0
+        for n in names:
+            if n not in self.drivers:
+                src_mask |= 1 << idx[n]
+        rare_mask = 0
+        for n in names:
+            if F[n]["rarity"] < 0.1:
+                rare_mask |= 1 << idx[n]
+
+        for n in names:
+            cone = fi[n].bit_count()
+            F[n]["fanin_cone"] = cone
+            F[n]["fanout_cone"] = fo[n].bit_count()
+            F[n]["support"] = (fi[n] & src_mask).bit_count()                      # PIs/flops that can affect it
+            F[n]["log2_paths"] = math.log2(paths[n]) if paths[n] > 0 else 0.0     # path multiplicity
+            F[n]["reconv"] = paths[n] / max(1, cone) if cone else 0.0             # >1 => reconvergent logic
+            F[n]["dist_from_inputs"] = mind[n]
+            F[n]["cone_rare_frac"] = (fi[n] & rare_mask).bit_count() / cone if cone else 0.0
+
+        # driver type + neighbourhood context
+        for n in names:
+            d = self.drivers.get(n)
+            t = self._gate_type(d) if d is not None else None
+            grp = self.GROUPS.get(t, "source")
+            F[n]["driver_type"] = grp
+            for gname in ("andlike", "orlike", "xorlike", "invbuf", "flop", "source"):
+                F[n]["t_" + gname] = int(grp == gname)
+        for g in self.sequential_gates:
+            o = self._gate_output(g)
+            for x in ([o] if isinstance(o, str) else o):
+                if x in F:
+                    F[x]["driver_type"] = "flop"
+                    for gname in ("andlike", "orlike", "xorlike", "invbuf", "flop", "source"):
+                        F[x]["t_" + gname] = int(gname == "flop")
+        const_driven = set()
+        for g in self.combinational_gates:
+            if self._gate_type(g) == "buf" and self._gate_inputs(g)[0] in ("0", "1"):
+                o = self._gate_output(g)
+                const_driven.update([o] if isinstance(o, str) else o)
+        for n in names:
+            F[n]["const_driven"] = int(n in const_driven)
+
+        for n in names:
+            d = self.drivers.get(n)
+            ins = [i for i in (self._gate_inputs(d) if d is not None else []) if i in idx]
+            outs = []
+            for c in self.consumers[n]:
+                o = self._gate_output(c)
+                outs += [x for x in ([o] if isinstance(o, str) else o) if x in idx]
+            nb = ins + outs
+            F[n]["in_min_rarity"] = min((F[i]["rarity"] for i in ins), default=1.0)
+            F[n]["nbr_mean_depth"] = float(np.mean([self.net_map[x].depth for x in nb])) if nb else 0.0
+            F[n]["nbr_mean_cone"] = float(np.mean([fi[x].bit_count() for x in nb])) if nb else 0.0
+            F[n]["nbr_mean_rarity"] = float(np.mean([F[x]["rarity"] for x in nb])) if nb else 0.0
+        return F
+
+    COLUMNS = ["Net_Name", "fanin", "fanout", "fanin2", "fanout2", "depth", "dist_from_inputs",
+               "dist_to_outputs", "influence", "fanin_cone", "fanout_cone", "support", "log2_paths", "reconv",
+               "cc0", "cc1", "co", "observable", "p1", "rarity", "in_min_rarity", "cone_rare_frac",
+               "t_andlike", "t_orlike", "t_xorlike", "t_invbuf", "t_flop", "t_source", "const_driven",
+               "nbr_mean_depth", "nbr_mean_cone", "nbr_mean_rarity", "driver_type"]
+
+    def rows(self):
+        F = self.extract_all()
+        out = []
+        for n in self.nets:
+            f = F[n.name]
+            cc0, cc1 = n.cc if n.cc is not None else (None, None)
+            r = dict(Net_Name=n.name, fanin=n.fanin, fanout=n.fanout, fanin2=n.fanin2, fanout2=n.fanout2,
+                     depth=n.depth, dist_from_inputs=f["dist_from_inputs"], dist_to_outputs=n.distToOutputs,
+                     influence=round(n.influence, 4), cc0=cc0, cc1=cc1, co=n.co,
+                     observable=int(n.co is not None))
+            r.update({k: v for k, v in f.items() if k in self.COLUMNS and k not in r})
+            for k in ("p1", "rarity", "in_min_rarity", "cone_rare_frac", "log2_paths", "reconv",
+                      "nbr_mean_depth", "nbr_mean_cone", "nbr_mean_rarity"):
+                r[k] = round(r[k], 4)
+            out.append(r)
+        return out
+
+
+def trojan_nets(netlist_path, info_path):
+    v = open(netlist_path).read()
+    tg = {x for x in open(info_path).read().split() if re.fullmatch(r"g\d+", x)}
+    nets = set()
+    for m in re.finditer(r"^\s*(nand|and|nor|or|not|buf|xor|xnor|dff)\s+(\w+)\s*\((.*?)\)\s*;", v, re.M | re.S):
+        if m.group(2) in tg:
+            body = m.group(3)
+            if m.group(1) == "dff":
+                outs = re.findall(r"\.Q\(\s*([^)\s]+)\s*\)", body)
+            else:
+                sg = [s.strip() for s in body.split(",")]
+                outs = sg[:-1] if m.group(1) == "buf" else sg[:1]
+            nets.update(o for o in outs if is_net(o))
+    return nets
+
 def main():
    parser = argparse.ArgumentParser(description="Script to interpret netlist designs")
    parser.add_argument("filename", type=str, help="Name of netlist file")
+   parser.add_argument("--trojan-info", default=None, help="Trojan_info file; adds a ground-truth label column")
    args = parser.parse_args()
 
    try:
@@ -945,28 +1126,23 @@ def main():
       print(error)
       return
 
-   extracted_netlist = Netlist(inputs, outputs, gates, nets)
-   extracted_netlist.extract_features()
-   
+   extracted_netlist = Netlist3(inputs, outputs, gates, nets)
+   rows = extracted_netlist.rows()
+   columns = list(Netlist3.COLUMNS)
+
+   #Optional ground-truth label (evaluation only, never used to compute a feature)
+   if args.trojan_info:
+      trojan = trojan_nets("./netlists/" + args.filename, args.trojan_info)
+      for row in rows:
+         row["label"] = "Trojan" if row["Net_Name"] in trojan else "normal"
+      columns.append("label")
+
    #create csv output file
    outfile = re.sub(r'.[^.]+$', "", args.filename)
    with open(outfile + ".csv", "w") as fout:
-      fout.write("Net_Name, immediate_fanin, immediate_fanout, level_2_fanin, level_2_fanout, depth, controllability, observability, distance_to_outputs, rarity, influence\n")
-      for net in extracted_netlist.nets:
-         fout.write(net.name)
-         fout.write("," + str(net.fanin if net.fanin is not None else ""))
-         fout.write("," + str(net.fanout if net.fanout is not None else ""))
-         fout.write("," + str(net.fanin2 if net.fanin2 is not None else ""))
-         fout.write("," + str(net.fanout2 if net.fanout2 is not None else ""))
-         fout.write("," + str(net.depth if net.depth is not None else ""))
-         if net.cc is not None:
-            fout.write(",CC0=" + str(net.cc[0] if net.cc[0] is not None else "") + " CC1=" + str(net.cc[1] if net.cc[1] is not None else ""))
-         else:
-            fout.write(",CC0= CC1=")
-         fout.write("," + str(net.co if net.co is not None else ""))
-         fout.write("," + str(net.distToOutputs if net.distToOutputs is not None else ""))
-         fout.write("," + str(net.rarity if net.rarity is not None else ""))
-         fout.write("," + str(net.influence if net.influence is not None else "") + "\n")
-            
+      fout.write(",".join(columns) + "\n")
+      for row in rows:
+         fout.write(",".join("" if row.get(c) is None else str(row[c]) for c in columns) + "\n")
+
 if __name__ == "__main__":
    main()

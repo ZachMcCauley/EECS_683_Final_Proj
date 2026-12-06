@@ -6,10 +6,11 @@ Sources: scikit-learn documentation, Claude Sonnet 5.5,
 AI disclosure: Claude Sonnet 5.5 was used to assist in the development of this code
 """
 import re, sys, numpy as np, pandas as pd
-from sklearn.preprocessing import RobustScaler
+from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import IsolationForest
 from sklearn.neighbors import LocalOutlierFactor
 from sklearn.cluster import KMeans
+from sklearn.mixture import GaussianMixture
 
 def trojan_nets(design):
     v = open(f"netlists/{design}.v").read()
@@ -28,50 +29,64 @@ def trojan_nets(design):
     return nets
 
 def load(design):
-    df = pd.read_csv(f"{design}.csv", skipinitialspace=True)
-    cc = df["controllability"].str.extract(r"CC0=(\S*)\s+CC1=(\S*)")
-    df["cc0"] = pd.to_numeric(cc[0], errors="coerce")
-    df["cc1"] = pd.to_numeric(cc[1], errors="coerce")
-    df["label"] = df["Net_Name"].isin(trojan_nets(design)).astype(int)
+    design = re.sub(r"\.csv$", "", design)
+    df = pd.read_csv(f"{design}.csv")
+    if "label" not in df.columns:
+        df["label"] = np.where(df["Net_Name"].isin(trojan_nets(design)), "Trojan", "normal")
     return df
 
-FEATS = ["immediate_fanin","immediate_fanout","level_2_fanin","level_2_fanout","depth",
-         "cc0","cc1","observability","distance_to_outputs","rarity","influence"]
+COUNT = ["fanin","fanout","fanin2","fanout2","depth","dist_from_inputs","dist_to_outputs","fanin_cone",
+         "fanout_cone","support","log2_paths","reconv","cc0","cc1","co"]
+OTHER = ["influence","p1","rarity","in_min_rarity","cone_rare_frac","t_andlike","t_orlike","t_xorlike",
+         "t_invbuf","t_flop","t_source","const_driven","nbr_mean_depth","nbr_mean_cone","nbr_mean_rarity"]
+FEATS = COUNT + OTHER
+SCORE_POS = ["support","fanin_cone","nbr_mean_cone","nbr_mean_depth"]; SCORE_NEG = ["in_min_rarity"]
 
 def prep(df):
-    X = df[FEATS].copy()
-    for c in ["cc0","cc1","observability","distance_to_outputs"]:
-        big = X[c].replace([np.inf], np.nan)
-        X[c+"_missing"] = big.isna().astype(int)          # unobservable/uncontrollable is itself a signal
-        X[c] = np.log1p(big.fillna(big.max() * 2 if big.notna().any() else 0))
-    return RobustScaler().fit_transform(X)
+    X = df[FEATS].replace([np.inf, -np.inf], np.nan).copy()
+    for c in ["cc0","cc1","co","dist_to_outputs"]:
+        X[c+"_missing"] = X[c].isna().astype(float)        # unobservable/uncontrollable is itself a signal
+        X[c] = X[c].fillna(X[c].max() * 2 if X[c].notna().any() else 0)
+    for c in COUNT:
+        X[c] = np.log1p(X[c])
+    X = X.loc[:, X.std() > 0]
+    return pd.DataFrame(StandardScaler().fit_transform(X), columns=X.columns, index=X.index)
 
-def detectors(X, k):
+def suspicious_cluster(Z, assign):
+    pos = [c for c in SCORE_POS if c in Z]; neg = [c for c in SCORE_NEG if c in Z]
+    s = []
+    for k in (0, 1):
+        m = Z[assign == k]
+        s.append(m[pos].mean().mean() - (m[neg].mean().mean() if neg else 0))
+    return int(np.argmax(s))
+
+def detectors(X, k=2):
     out = {}
-    s = -IsolationForest(n_estimators=300, contamination="auto", random_state=0).fit(X).score_samples(X)
-    out["IsolationForest"] = s
-    out["LOF"] = -LocalOutlierFactor(n_neighbors=20).fit(X).negative_outlier_factor_
-    km = KMeans(n_clusters=3, n_init=10, random_state=0).fit(X)      # COTD-style: small cluster = suspicious
-    size = np.bincount(km.labels_)
-    d = np.linalg.norm(X - km.cluster_centers_[km.labels_], axis=1)
-    out["KMeans-dist"] = d
+    km = KMeans(n_clusters=k, n_init=20, random_state=0).fit(X); a = km.labels_      # COTD-style clustering
+    out["KMeans(k=2)"] = (suspicious_cluster(X, a) == a).astype(int)
+    gm = GaussianMixture(k, covariance_type="diag", n_init=10, random_state=0).fit(X); a = gm.predict(X)
+    out["GMM(k=2)"] = (suspicious_cluster(X, a) == a).astype(int)
+    frac = out["KMeans(k=2)"].mean()
+    s = -IsolationForest(n_estimators=300, random_state=0).fit(X).score_samples(X)
+    out["IsolationForest"] = (s > np.quantile(s, 1 - frac)).astype(int)
+    s = -LocalOutlierFactor(n_neighbors=20).fit(X).negative_outlier_factor_
+    out["LOF"] = (s > np.quantile(s, 1 - frac)).astype(int)
     return out
 
-def evaluate(y, score, frac):
-    thr = np.quantile(score, 1 - frac)
-    p = (score > thr).astype(int)
+def evaluate(y, p):
     tp = int(((p==1)&(y==1)).sum()); fp = int(((p==1)&(y==0)).sum())
     fn = int(((p==0)&(y==1)).sum()); tn = int(((p==0)&(y==0)).sum())
     pr = tp/(tp+fp) if tp+fp else 0; rc = tp/(tp+fn) if tp+fn else 0
     f1 = 2*pr*rc/(pr+rc) if pr+rc else 0
-    return dict(TP=tp,FP=fp,FN=fn,TN=tn,precision=round(pr,3),recall=round(rc,3),F1=round(f1,3))
+    return dict(TP=tp,FP=fp,FN=fn,TN=tn,precision=round(pr,3),recall=round(rc,3),F1=round(f1,3),
+                FNR=round(fn/(tp+fn),3), FPR=round(fp/(fp+tn),3))
 
 if __name__ == "__main__":
     for d in (sys.argv[1:] or ["design8","design48"]):
-        df = load(d); y = df["label"].values; X = prep(df)
-        print(f"\n== {d}: {len(df)} nets, {y.sum()} Trojan ({y.mean():.1%}) ==")
-        from sklearn.metrics import roc_auc_score
-        for name, s in detectors(X, 3).items():
-            print(f"{name:16s} AUC={roc_auc_score(y,s):.3f}", evaluate(y, s, 0.10))
-        print("per-feature mean (Trojan vs normal):")
-        print(df.groupby("label")[FEATS].mean().round(2).T.to_string())
+        d = re.sub(r"\.csv$", "", d)
+        df = load(d); y = (df["label"] == "Trojan").astype(int).values; X = prep(df)
+        print(f"\n== {d}.csv: {len(df)} nets, {y.sum()} Trojan ({y.mean():.1%}) ==")
+        preds = detectors(X)
+        print(pd.DataFrame({name: evaluate(y, p) for name, p in preds.items()}).T.to_string())
+        df["pred_KMeans"] = preds["KMeans(k=2)"]; df["pred_GMM"] = preds["GMM(k=2)"]
+        df.to_csv(f"{d}_detected.csv", index=False)
