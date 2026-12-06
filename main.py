@@ -78,6 +78,10 @@ class Netlist:
 
       #Maps each net to the gates that consume it
       self.consumers = defaultdict(list)
+
+      #Same as drivers/consumers but including sequential gates; used only for fan-in/fan-out
+      self.fan_drivers = {}
+      self.fan_consumers = defaultdict(list)
       self._build_graph()
 
    #Helper methods
@@ -119,6 +123,15 @@ class Netlist:
          for input_net in set(self._gate_inputs(gate)):
             if input_net not in ("0", "1"):
                self.consumers[input_net].append(gate)
+
+      for gate in self.gates:
+         output = self._gate_output(gate)
+         for out in ([output] if isinstance(output, str) else output):
+            self.fan_drivers[out] = gate
+
+         for input_net in set(self._gate_inputs(gate)):
+            if input_net not in ("0", "1"):
+               self.fan_consumers[input_net].append(gate)
 
    #Return combinational gates in topological order
    #Raises an error if the combinational portion of the netlist contains a cycle
@@ -168,7 +181,7 @@ class Netlist:
    #Primary inputs and nets without a driving gate have fan-in 0
    def extract_fanin(self):
       for net in self.nets:
-         driver = self.drivers.get(net.name)
+         driver = self.fan_drivers.get(net.name)
 
          count = 0
          if driver is not None:
@@ -181,12 +194,7 @@ class Netlist:
    #Calculate the number of gates that immediately consume each net
    def extract_fanout(self):
       for net in self.nets:
-         fanout = set()
-
-         for gate in self.gates:
-            if net.name in self._gate_inputs(gate):
-               fanout.add(gate)
-         self._set_feature(net.name, "fanout", len(fanout))
+         self._set_feature(net.name, "fanout", len(self.fan_consumers[net.name]))
 
    #Calculate the number of unique upstream nets within two combinational logic levels
    #Level 1: nets directly feeding the net's driving gate
@@ -200,7 +208,7 @@ class Netlist:
             next_level = set()
 
             for current_net in current_level:
-               driver = self.drivers.get(current_net)
+               driver = self.fan_drivers.get(current_net)
 
                if driver is None:
                   continue
@@ -226,7 +234,7 @@ class Netlist:
             next_level = set()
 
             for current_net in current_level:
-               for consumer in self.consumers[current_net]:
+               for consumer in self.fan_consumers[current_net]:
                   output = self._gate_output(consumer)
 
                   if isinstance(output, str):
