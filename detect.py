@@ -5,7 +5,7 @@ Sources: scikit-learn documentation, Claude Sonnet 5.5,
  Recovery Based on Controllability and Observability in Gate-Level Netlist"
 AI disclosure: Claude Sonnet 5.5 was used to assist in the development of this code
 """
-import re, sys, numpy as np, pandas as pd
+import os, re, sys, numpy as np, pandas as pd
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import IsolationForest
 from sklearn.neighbors import LocalOutlierFactor
@@ -32,7 +32,11 @@ def load(design):
     design = re.sub(r"\.csv$", "", design)
     df = pd.read_csv(f"{design}.csv")
     if "label" not in df.columns:
-        df["label"] = np.where(df["Net_Name"].isin(trojan_nets(design)), "Trojan", "normal")
+        info_path = f"netlists/Trojan_info_{design}.txt"
+        if os.path.exists(info_path):
+            df["label"] = np.where(df["Net_Name"].isin(trojan_nets(design)), "Trojan", "normal")
+        else:
+            df["label"] = None   # no ground truth available; detector still runs, scoring is skipped
     return df
 
 COUNT = ["fanin","fanout","fanin2","fanout2","depth","dist_from_inputs","dist_to_outputs","fanin_cone",
@@ -84,9 +88,14 @@ def evaluate(y, p):
 if __name__ == "__main__":
     for d in (sys.argv[1:] or ["design8","design48"]):
         d = re.sub(r"\.csv$", "", d)
-        df = load(d); y = (df["label"] == "Trojan").astype(int).values; X = prep(df)
-        print(f"\n== {d}.csv: {len(df)} nets, {y.sum()} Trojan ({y.mean():.1%}) ==")
+        df = load(d); X = prep(df)
         preds = detectors(X)
-        print(pd.DataFrame({name: evaluate(y, p) for name, p in preds.items()}).T.to_string())
         df["pred_KMeans"] = preds["KMeans(k=2)"]; df["pred_GMM"] = preds["GMM(k=2)"]
+        if df["label"].isna().all():
+            print(f"\n== {d}.csv: {len(df)} nets, no Trojan_info file found -> flags only, no scoring ==")
+            print(f"KMeans flagged {int(preds['KMeans(k=2)'].sum())} nets, GMM flagged {int(preds['GMM(k=2)'].sum())} nets")
+        else:
+            y = (df["label"] == "Trojan").astype(int).values
+            print(f"\n== {d}.csv: {len(df)} nets, {y.sum()} Trojan ({y.mean():.1%}) ==")
+            print(pd.DataFrame({name: evaluate(y, p) for name, p in preds.items()}).T.to_string())
         df.to_csv(f"{d}_detected.csv", index=False)
