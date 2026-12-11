@@ -7,7 +7,7 @@ Running Feature Extraction Tool:
 netlist CSV file should appear be created in the same directory as main.py
 
 Running Trojan Detection Algorithm:
-  Case A: Trojan info file is avaliable (as in Trojan_info_design8.txt and Trojan_info_design48.txt)
+1. Case A: Trojan info file is avaliable (as in Trojan_info_design8.txt and Trojan_info_design48.txt)
     1. Run the feature extraction tool using python: "python main.py <netlist.v> --trojan-info netlists/Trojan_info_<netlist.txt>"
     2. The resulting CSV file should be in the same directory as detect.py, keep it there.
     3. Run the trojan detection tool using python: "python detect.py <netlist.csv>".
@@ -16,7 +16,7 @@ Running Trojan Detection Algorithm:
     and is scored against the known trojan nets. A <netlist>_detected.csv file with each net's predicted label (0 for normal, 1 for trojan) 
     appears in the same directory as detect.py
 
-  Case b: No Trojan info file is avaliable
+2. Case b: No Trojan info file is avaliable
     1. Run the feature extraction tool using python: "python main.py <netlist.v>". 
     The resulting CSV has all 32 features but no label column (normal vs trojan)
     2. The resulting CSV file should be in the same directory as detect.py, keep it there.
